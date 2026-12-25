@@ -43,20 +43,32 @@
     const makePairKey = (id1, id2) => [id1, id2].sort().join('__');
     const makeQuadKey = (ids) => [...ids].sort().join('__');
 
+    const shuffleArray = (arr) => {
+      const a = [...arr];
+      for (let i = a.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [a[i], a[j]] = [a[j], a[i]];
+      }
+      return a;
+    };
+
     // ==========================================
-    // 対戦表生成アルゴリズム（ペア固定対応）
+    // 対戦表生成アルゴリズム（ペア固定・未ペア優先・対戦分散対応）
     // ==========================================
     const generateNextRound = (players, courtCount, roundNumber, historyRounds, fixedPairs = []) => {
       // 1. 参加可能者の抽出
       const available = players.filter(p => p.status !== 'left' && p.status !== 'rest_indef' && p.status !== 'rest_next');
-      
+
       // 有効な固定ペアの抽出（2人とも参加可能な場合のみ固定適用）
       const activeFixedPairs = [];
       const fixedPlayerIds = new Set();
-      fixedPairs.forEach(pair => {
+      const fixedPairKeys = new Set();
+      (fixedPairs || []).forEach(pair => {
+        if (!pair || pair.length < 2) return;
+        fixedPairKeys.add(makePairKey(pair[0], pair[1]));
         const p1 = available.find(p => p.id === pair[0]);
         const p2 = available.find(p => p.id === pair[1]);
-        if (p1 && p2) {
+        if (p1 && p2 && !fixedPlayerIds.has(p1.id) && !fixedPlayerIds.has(p2.id)) {
           activeFixedPairs.push([p1, p2]);
           fixedPlayerIds.add(p1.id);
           fixedPlayerIds.add(p2.id);
@@ -84,6 +96,7 @@
       const recent2Pairs = new Set();
       const recent1Opps = new Set();
       const recent2Opps = new Set();
+      const recent1Quads = new Set();
 
       const completed = historyRounds.filter(r => r.status === 'completed');
       const totalRounds = completed.length;
@@ -113,144 +126,342 @@
 
           const q = makeQuadKey([...m.teamA, ...m.teamB]);
           quadCounts.set(q, (quadCounts.get(q) || 0) + 1);
+          if (isL1) recent1Quads.add(q);
         });
       });
 
-      // 出場ユニット（固定ペアは1ユニット、個人は1ユニット）のスコアリング
-      // 固定ペアユニット
-      const units = [];
+      // 1コート分のペナルティ計算（未ペア消化 > 連続対戦回避 > 対戦回数均等化）
+      const calcCourtPenalty = (tA, tB) => {
+        let penalty = 0;
+        const pA = makePairKey(tA[0].id, tA[1].id);
+        const pB = makePairKey(tB[0].id, tB[1].id);
+
+        // ペア重複ペナルティ（固定ペア以外・回数二乗で未ペアを最優先）
+        if (!fixedPairKeys.has(pA)) {
+          const cnt = pairCounts.get(pA) || 0;
+          penalty += cnt * cnt * 1000;
+          if (recent1Pairs.has(pA)) penalty += 5000;
+          if (recent2Pairs.has(pA)) penalty += recent1Pairs.has(pA) ? 20000 : 300;
+        }
+        if (!fixedPairKeys.has(pB)) {
+          const cnt = pairCounts.get(pB) || 0;
+          penalty += cnt * cnt * 1000;
+          if (recent1Pairs.has(pB)) penalty += 5000;
+          if (recent2Pairs.has(pB)) penalty += recent1Pairs.has(pB) ? 20000 : 300;
+        }
+
+        // 対戦相手ペナルティ（個人対個人・回数二乗で均等分散）
+        const opps = [
+          makePairKey(tA[0].id, tB[0].id),
+          makePairKey(tA[0].id, tB[1].id),
+          makePairKey(tA[1].id, tB[0].id),
+          makePairKey(tA[1].id, tB[1].id)
+        ];
+        for (let i = 0; i < 4; i++) {
+          const opp = opps[i];
+          const cnt = oppCounts.get(opp) || 0;
+          penalty += cnt * cnt * 80;
+          if (recent1Opps.has(opp)) penalty += 220;
+          if (recent1Opps.has(opp) && recent2Opps.has(opp)) penalty += 2500;
+        }
+
+        // 同一4人重複ペナルティ
+        const q = makeQuadKey([tA[0].id, tA[1].id, tB[0].id, tB[1].id]);
+        const qc = quadCounts.get(q) || 0;
+        penalty += qc * qc * 300;
+        if (recent1Quads.has(q)) penalty += 600;
+
+        return penalty;
+      };
+
+      // 出場ユニット（固定ペアは1ユニット、個人は1ユニット）の基本スコア計算
+      const baseUnits = [];
       activeFixedPairs.forEach(pair => {
         const avgMatches = (pair[0].matchCount + pair[1].matchCount) / 2;
-        let score = avgMatches * 100;
-        if (pair[0].lastRestedRound === roundNumber - 1 || pair[1].lastRestedRound === roundNumber - 1) score -= 45;
-        score += Math.random() * 5;
-        units.push({ type: 'pair', players: pair, size: 2, score });
+        let baseScore = avgMatches * 100;
+        if (pair[0].lastRestedRound === roundNumber - 1 || pair[1].lastRestedRound === roundNumber - 1) baseScore -= 45;
+        baseUnits.push({ type: 'pair', players: pair, size: 2, baseScore });
       });
 
-      // 個人ユニット
       available.filter(p => !fixedPlayerIds.has(p.id)).forEach(p => {
-        let score = p.matchCount * 100;
-        if (p.lastRestedRound === roundNumber - 1) score -= 45;
-        if (p.status === 'leave_early') score -= 30;
-        if (p.status === 'prefer_play') score -= 15;
-        score += Math.random() * 5;
-        units.push({ type: 'single', players: [p], size: 1, score });
+        let baseScore = p.matchCount * 100;
+        if (p.lastRestedRound === roundNumber - 1) baseScore -= 45;
+        if (p.status === 'leave_early') baseScore -= 30;
+        if (p.status === 'prefer_play') baseScore -= 15;
+        baseUnits.push({ type: 'single', players: [p], size: 1, baseScore });
       });
 
-      units.sort((a, b) => a.score - b.score);
+      // 出場メンバー候補を生成（休憩者が出る場合は同条件のタイブレークを最大8パターン試す）
+      const selectMembersOnce = () => {
+        const units = baseUnits
+          .map(u => ({ ...u, rand: Math.random() }))
+          .sort((a, b) => (a.baseScore !== b.baseScore ? a.baseScore - b.baseScore : a.rand - b.rand));
 
-      // 必要人数（neededCount）分をユニットから選出
-      const selectedPlayers = [];
-      for (const u of units) {
-        if (selectedPlayers.length + u.size <= neededCount) {
-          selectedPlayers.push(...u.players);
+        const selected = [];
+        for (const u of units) {
+          if (selected.length + u.size <= neededCount) {
+            selected.push(...u.players);
+          }
+        }
+
+        // 固定ペアの都合で端数が出た場合、残り参加可能者から試合数の少ない順に補充
+        if (selected.length < neededCount) {
+          const selectedIdSet = new Set(selected.map(sp => sp.id));
+          const notSelected = available
+            .filter(p => !selectedIdSet.has(p.id))
+            .map(p => ({ p, rand: Math.random() }))
+            .sort((a, b) => (a.p.matchCount !== b.p.matchCount ? a.p.matchCount - b.p.matchCount : a.rand - b.rand));
+          while (selected.length < neededCount && notSelected.length > 0) {
+            selected.push(notSelected.shift().p);
+          }
+        }
+        return selected;
+      };
+
+      const candidateSelections = [];
+      const seenSelections = new Set();
+      const maxSelectionAttempts = available.length > neededCount ? 16 : 1;
+      const maxUniqueSelections = available.length > neededCount ? 8 : 1;
+
+      for (let s = 0; s < maxSelectionAttempts && candidateSelections.length < maxUniqueSelections; s++) {
+        const sel = selectMembersOnce();
+        const key = sel.map(p => p.id).sort().join('__');
+        if (!seenSelections.has(key)) {
+          seenSelections.add(key);
+          candidateSelections.push(sel);
         }
       }
 
-      // もしユニットの組み合わせで端数が出た場合、残り個人から補充
-      if (selectedPlayers.length < neededCount) {
-        const notSelected = available.filter(p => !selectedPlayers.some(sp => sp.id === p.id));
-        notSelected.sort((a, b) => a.matchCount - b.matchCount);
-        while (selectedPlayers.length < neededCount && notSelected.length > 0) {
-          selectedPlayers.push(notSelected.shift());
-        }
-      }
+      // 選ばれた出場メンバーに対して最適配置を探索
+      const solveForSelection = (selectedPlayers) => {
+        const selectedIdSet = new Set(selectedPlayers.map(p => p.id));
+        const selectedFixed = [];
+        const fixedUsedIds = new Set();
 
-      const resting = players.filter(p => !selectedPlayers.some(s => s.id === p.id));
-
-      // 最適組み合わせ探索（モンテカルロ法 400試行）
-      let bestMatches = [];
-      let bestPenalty = Infinity;
-
-      for (let iter = 0; iter < 400; iter++) {
-        // 固定ペアは維持したまま配置
-        const selectedPairs = [];
-        const individualPool = [];
-
-        // 固定ペアを登録
         activeFixedPairs.forEach(pair => {
-          if (selectedPlayers.some(p => p.id === pair[0].id) && selectedPlayers.some(p => p.id === pair[1].id)) {
-            selectedPairs.push([pair[0], pair[1]]);
+          if (selectedIdSet.has(pair[0].id) && selectedIdSet.has(pair[1].id)) {
+            selectedFixed.push([pair[0], pair[1]]);
+            fixedUsedIds.add(pair[0].id);
+            fixedUsedIds.add(pair[1].id);
           }
         });
 
-        // 固定ペア以外の出場者
-        const usedIds = new Set(selectedPairs.flatMap(pair => [pair[0].id, pair[1].id]));
-        selectedPlayers.forEach(p => {
-          if (!usedIds.has(p.id)) individualPool.push(p);
-        });
+        const freePlayers = selectedPlayers.filter(p => !fixedUsedIds.has(p.id));
+        let bestPairsOrder = null;
+        let bestPen = Infinity;
 
-        // 残りの個人をランダムに2人組ペアにする
-        individualPool.sort(() => Math.random() - 0.5);
-        for (let i = 0; i < individualPool.length; i += 2) {
-          if (individualPool[i + 1]) {
-            selectedPairs.push([individualPool[i], individualPool[i + 1]]);
+        // 2コート以下（最大8人）は全パターン完全探索（最大315通り）
+        if (activeCourts <= 2) {
+          const shFree = shuffleArray(freePlayers);
+          const used = new Array(shFree.length).fill(false);
+          const freePairs = [];
+
+          const evaluateAllPairs = (allPairs) => {
+            if (activeCourts === 1) {
+              const pen = calcCourtPenalty(allPairs[0], allPairs[1]) + Math.random() * 0.01;
+              if (pen < bestPen) {
+                bestPen = pen;
+                bestPairsOrder = [allPairs[0], allPairs[1]];
+              }
+            } else {
+              const matchings = [
+                [0, 1, 2, 3],
+                [0, 2, 1, 3],
+                [0, 3, 1, 2]
+              ];
+              for (let m = 0; m < matchings.length; m++) {
+                const [i, j, k, l] = matchings[m];
+                const pen = calcCourtPenalty(allPairs[i], allPairs[j])
+                  + calcCourtPenalty(allPairs[k], allPairs[l])
+                  + Math.random() * 0.01;
+                if (pen < bestPen) {
+                  bestPen = pen;
+                  bestPairsOrder = [allPairs[i], allPairs[j], allPairs[k], allPairs[l]];
+                }
+              }
+            }
+          };
+
+          const buildFreePairs = (start) => {
+            if (freePairs.length * 2 === shFree.length) {
+              evaluateAllPairs([...selectedFixed, ...freePairs]);
+              return;
+            }
+            let first = start;
+            while (used[first]) first++;
+            used[first] = true;
+            for (let second = first + 1; second < shFree.length; second++) {
+              if (!used[second]) {
+                used[second] = true;
+                freePairs.push([shFree[first], shFree[second]]);
+                buildFreePairs(first + 1);
+                freePairs.pop();
+                used[second] = false;
+              }
+            }
+            used[first] = false;
+          };
+
+          buildFreePairs(0);
+          return { pairsOrder: bestPairsOrder, penalty: Math.floor(bestPen) };
+        }
+
+        // 3コート以上（12人〜）はマルチスタート局所探索（2人入れ替え＋ペア入れ替え）
+        const starts = candidateSelections.length > 1 ? 20 : 50;
+        const pairCount = activeCourts * 2;
+
+        for (let st = 0; st < starts; st++) {
+          const shFree = shuffleArray(freePlayers);
+          const pairs = [];
+          selectedFixed.forEach(fp => pairs.push({ members: [fp[0], fp[1]], fixed: true }));
+          for (let i = 0; i < shFree.length; i += 2) {
+            pairs.push({ members: [shFree[i], shFree[i + 1]], fixed: false });
+          }
+
+          // ペアをコートにランダム配置
+          const curPairs = shuffleArray(pairs);
+          const courtPens = new Array(activeCourts);
+          let curTotal = 0;
+          for (let c = 0; c < activeCourts; c++) {
+            courtPens[c] = calcCourtPenalty(curPairs[c * 2].members, curPairs[c * 2 + 1].members);
+            curTotal += courtPens[c];
+          }
+
+          // 局所改善ループ（ペナルティが下がる入れ替えがなくなるまで繰り返す）
+          let improved = true;
+          while (improved) {
+            improved = false;
+            let bestDelta = 0;
+            let bestMove = null;
+
+            // 操作1: 固定でない2ペア間で選手を1人ずつ入れ替え
+            for (let i = 0; i < pairCount; i++) {
+              if (curPairs[i].fixed) continue;
+              const c1 = i >> 1;
+              for (let j = i + 1; j < pairCount; j++) {
+                if (curPairs[j].fixed) continue;
+                const c2 = j >> 1;
+                const oldPen = c1 === c2 ? courtPens[c1] : courtPens[c1] + courtPens[c2];
+
+                for (let a = 0; a < 2; a++) {
+                  for (let b = 0; b < 2; b++) {
+                    const tmp = curPairs[i].members[a];
+                    curPairs[i].members[a] = curPairs[j].members[b];
+                    curPairs[j].members[b] = tmp;
+
+                    const newPen = c1 === c2
+                      ? calcCourtPenalty(curPairs[c1 * 2].members, curPairs[c1 * 2 + 1].members)
+                      : calcCourtPenalty(curPairs[c1 * 2].members, curPairs[c1 * 2 + 1].members)
+                        + calcCourtPenalty(curPairs[c2 * 2].members, curPairs[c2 * 2 + 1].members);
+
+                    const delta = newPen - oldPen;
+                    if (delta < bestDelta) {
+                      bestDelta = delta;
+                      bestMove = { type: 'player', i, j, a, b };
+                    }
+
+                    curPairs[j].members[b] = curPairs[i].members[a];
+                    curPairs[i].members[a] = tmp;
+                  }
+                }
+              }
+            }
+
+            // 操作2: 別コート間でペアごと入れ替え（固定ペアにも対応）
+            for (let i = 0; i < pairCount; i++) {
+              const c1 = i >> 1;
+              for (let j = (c1 + 1) * 2; j < pairCount; j++) {
+                const c2 = j >> 1;
+                const oldPen = courtPens[c1] + courtPens[c2];
+
+                const tmp = curPairs[i];
+                curPairs[i] = curPairs[j];
+                curPairs[j] = tmp;
+
+                const newPen = calcCourtPenalty(curPairs[c1 * 2].members, curPairs[c1 * 2 + 1].members)
+                  + calcCourtPenalty(curPairs[c2 * 2].members, curPairs[c2 * 2 + 1].members);
+
+                const delta = newPen - oldPen;
+                if (delta < bestDelta) {
+                  bestDelta = delta;
+                  bestMove = { type: 'pair', i, j };
+                }
+
+                curPairs[j] = curPairs[i];
+                curPairs[i] = tmp;
+              }
+            }
+
+            if (bestMove) {
+              const { i, j } = bestMove;
+              const c1 = i >> 1;
+              const c2 = j >> 1;
+              if (bestMove.type === 'player') {
+                const tmp = curPairs[i].members[bestMove.a];
+                curPairs[i].members[bestMove.a] = curPairs[j].members[bestMove.b];
+                curPairs[j].members[bestMove.b] = tmp;
+              } else {
+                const tmp = curPairs[i];
+                curPairs[i] = curPairs[j];
+                curPairs[j] = tmp;
+              }
+              courtPens[c1] = calcCourtPenalty(curPairs[c1 * 2].members, curPairs[c1 * 2 + 1].members);
+              if (c1 !== c2) {
+                courtPens[c2] = calcCourtPenalty(curPairs[c2 * 2].members, curPairs[c2 * 2 + 1].members);
+              }
+              curTotal += bestDelta;
+              improved = true;
+            }
+          }
+
+          const tiePen = curTotal + Math.random() * 0.01;
+          if (tiePen < bestPen) {
+            bestPen = tiePen;
+            bestPairsOrder = curPairs.map(p => [p.members[0], p.members[1]]);
           }
         }
 
-        // ペア同士を各コートにシャッフル配置
-        selectedPairs.sort(() => Math.random() - 0.5);
+        return { pairsOrder: bestPairsOrder, penalty: Math.floor(bestPen) };
+      };
 
-        let penalty = 0;
-        const curMatches = [];
+      // 各出場メンバー候補の中から全体最良の結果を採用
+      let globalBestPenalty = Infinity;
+      let globalBestSelection = candidateSelections[0];
+      let globalBestPairsOrder = null;
 
-        for (let c = 0; c < activeCourts; c++) {
-          const tA = selectedPairs[c * 2];
-          const tB = selectedPairs[c * 2 + 1];
-          if (!tA || !tB) continue;
-
-          const pA = makePairKey(tA[0].id, tA[1].id);
-          const pB = makePairKey(tB[0].id, tB[1].id);
-
-          // ペア重複ペナルティ（固定ペア以外）
-          if (!fixedPairs.some(fp => makePairKey(fp[0], fp[1]) === pA)) {
-            penalty += (pairCounts.get(pA) || 0) * 50;
-            if (recent1Pairs.has(pA)) penalty += 500;
-            if (recent1Pairs.has(pA) && recent2Pairs.has(pA)) penalty += 5000;
-          }
-          if (!fixedPairs.some(fp => makePairKey(fp[0], fp[1]) === pB)) {
-            penalty += (pairCounts.get(pB) || 0) * 50;
-            if (recent1Pairs.has(pB)) penalty += 500;
-            if (recent1Pairs.has(pB) && recent2Pairs.has(pB)) penalty += 5000;
-          }
-
-          // 対戦相手ペナルティ
-          const opps = [
-            makePairKey(tA[0].id, tB[0].id),
-            makePairKey(tA[0].id, tB[1].id),
-            makePairKey(tA[1].id, tB[0].id),
-            makePairKey(tA[1].id, tB[1].id)
-          ];
-          opps.forEach(opp => {
-            penalty += (oppCounts.get(opp) || 0) * 20;
-            if (recent1Opps.has(opp)) penalty += 200;
-            if (recent1Opps.has(opp) && recent2Opps.has(opp)) penalty += 3000;
-          });
-
-          // 同一4人重複
-          const q = makeQuadKey([tA[0].id, tA[1].id, tB[0].id, tB[1].id]);
-          penalty += (quadCounts.get(q) || 0) * 100;
-
-          curMatches.push({
-            id: `m_${roundNumber}_${c + 1}`,
-            courtNumber: c + 1,
-            teamA: [tA[0].id, tA[1].id],
-            teamB: [tB[0].id, tB[1].id]
-          });
+      candidateSelections.forEach(sel => {
+        const res = solveForSelection(sel);
+        const tiePen = res.penalty + Math.random() * 0.01;
+        if (tiePen < globalBestPenalty) {
+          globalBestPenalty = tiePen;
+          globalBestSelection = sel;
+          globalBestPairsOrder = res.pairsOrder;
         }
+      });
 
-        if (penalty < bestPenalty) {
-          bestPenalty = penalty;
-          bestMatches = curMatches;
-        }
-      }
+      // コートの並び順だけランダム化して偏りを防ぐ
+      const courtIndices = shuffleArray(Array.from({ length: activeCourts }, (_, idx) => idx));
+      const bestMatches = courtIndices.map((origIdx, c) => {
+        const tA = globalBestPairsOrder[origIdx * 2];
+        const tB = globalBestPairsOrder[origIdx * 2 + 1];
+        return {
+          id: `m_${roundNumber}_${c + 1}`,
+          courtNumber: c + 1,
+          teamA: [tA[0].id, tA[1].id],
+          teamB: [tB[0].id, tB[1].id]
+        };
+      });
+
+      const selectedIdSet = new Set(globalBestSelection.map(s => s.id));
+      const resting = players.filter(p => !selectedIdSet.has(p.id));
+      const finalPenalty = Math.floor(globalBestPenalty);
 
       return {
         roundNumber,
         matches: bestMatches,
         restingPlayerIds: resting.map(p => p.id),
         status: 'draft',
-        warnings: bestPenalty > 300 ? ['参加人数の都合上、過去に対戦した組み合わせが含まれています。'] : []
+        warnings: finalPenalty >= 1000 ? ['参加人数の都合上、過去に組んだペアや対戦が含まれています。'] : []
       };
     };
 
